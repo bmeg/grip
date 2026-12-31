@@ -136,6 +136,10 @@ func NewGraph(ctx context.Context, driver TableDriver, mapping Mapping) (*Graph,
 				return nil, fmt.Errorf("%w: vertex row %q has no ID field %q", ErrMalformedRow, result.Row.ID, vt.ID)
 			}
 			id := vt.Prefix + key
+			if _, exists := g.vertices[id]; exists {
+				return nil, fmt.Errorf("%w: duplicate vertex ID %q in collection %q, configure distinct vertex prefixes",
+					ErrMalformedRow, id, vt.Collection)
+			}
 			g.vertices[id] = &vertexRecord{
 				vertex: gdbi.Vertex{
 					ID: id, Label: vt.Label, Data: cloneData(result.Row.Data), Loaded: true,
@@ -351,6 +355,28 @@ func (g *Graph) AddVertex(vertices []*gdbi.Vertex) error {
 		if old != nil && old.row.collection == mapping.Collection {
 			row = old.row
 		}
+		// Rows stored by more than one graph element must never be overwritten
+		// or deleted by a single-element operation: the extra copy would
+		// survive in the backend and corrupt the graph on reload. Rebuild the
+		// ownership map per element so earlier writes in the batch are seen.
+		owners := g.rowOwners()
+		otherCount := func(target rowRef) int {
+			count := 0
+			for _, owner := range owners[target] {
+				if owner != "vertex "+vertex.ID {
+					count++
+				}
+			}
+			return count
+		}
+		if otherCount(row) > 0 {
+			return fmt.Errorf("%w: vertex %q cannot use row %s.%s, shared with another graph element",
+				ErrUnsupported, vertex.ID, row.collection, row.id)
+		}
+		if old != nil && old.row != row && otherCount(old.row) > 0 {
+			return fmt.Errorf("%w: vertex %q cannot move off row %s.%s, shared with another graph element",
+				ErrUnsupported, vertex.ID, old.row.collection, old.row.id)
+		}
 		data := cloneData(vertex.Data)
 		data[mapping.ID] = key
 		if mapping.LabelField != "" {
@@ -390,9 +416,9 @@ func (g *Graph) AddEdge(edges []*gdbi.Edge) error {
 		if old != nil {
 			preferred = old.row.collection
 		}
-		mapping := g.edgeMapping(edge, preferred)
-		if mapping == nil {
-			return fmt.Errorf("%w: no edge mapping for %q with label %q", ErrInvalidRequest, edge.ID, edge.Label)
+		mapping, err := g.edgeMapping(edge, preferred)
+		if err != nil {
+			return err
 		}
 		data := cloneData(edge.Data)
 		data[mapping.From.Field] = strings.TrimPrefix(edge.From, mapping.From.Prefix)
@@ -401,16 +427,30 @@ func (g *Graph) AddEdge(edges []*gdbi.Edge) error {
 			data[mapping.LabelField] = mapping.LabelValue
 		}
 		row := rowRef{collection: mapping.Collection, id: strings.TrimPrefix(edge.ID, mapping.Prefix)}
+		// A repeated ID in one batch updates the same edge twice; count the
+		// other elements that would use the row.
+		otherCount := 0
+		for _, owner := range g.rowOwners()[row] {
+			if owner != "edge "+edge.ID {
+				otherCount++
+			}
+		}
+		if otherCount > 0 {
+			return fmt.Errorf("%w: edge %q cannot use row %s.%s, shared with another graph element",
+				ErrUnsupported, edge.ID, row.collection, row.id)
+		}
 		if err := writer.PutRow(context.Background(), row.collection, &Row{ID: row.id, Data: data}); err != nil {
 			return err
 		}
 		if old != nil {
+			// A repeated ID in one batch or a changed row location replaces
+			// the previous record, including its adjacency entries.
+			g.unindexEdge(old)
 			if old.row != row {
 				if err := deleteRow(writer, old.row); err != nil {
 					return err
 				}
 			}
-			g.unindexEdge(old)
 		}
 		g.indexEdge(&edgeRecord{
 			edge: gdbi.Edge{
@@ -436,14 +476,35 @@ func (g *Graph) unindexEdge(record *edgeRecord) {
 	g.inEdges[record.edge.To] = removeEdge(g.inEdges[record.edge.To], record)
 }
 
+// rowOwners maps every backend row referenced by a cached graph element to a
+// description of the elements that use it. Rows shared by multiple elements
+// must never be overwritten or deleted by a single-element operation.
+func (g *Graph) rowOwners() map[rowRef][]string {
+	owners := map[rowRef][]string{}
+	for id := range g.vertices {
+		row := g.vertices[id].row
+		owners[row] = append(owners[row], "vertex "+id)
+	}
+	for id := range g.edges {
+		row := g.edges[id].row
+		owners[row] = append(owners[row], "edge "+id)
+	}
+	return owners
+}
+
 // vertexMapping selects the mapping for a vertex, favoring the collection that
-// already stores it.
+// already stores it. The vertex ID must leave a nonempty suffix so the
+// persisted row keeps a usable ID field.
 func (g *Graph) vertexMapping(vertex *gdbi.Vertex, preferred string) (VertexTable, string, error) {
 	var match *VertexTable
 	for i := range g.mapping.Vertices {
 		vt := &g.mapping.Vertices[i]
 		if vt.Label != vertex.Label || !strings.HasPrefix(vertex.ID, vt.Prefix) {
 			continue
+		}
+		if strings.TrimPrefix(vertex.ID, vt.Prefix) == "" {
+			return VertexTable{}, "", fmt.Errorf("%w: vertex %q is empty after removing prefix %q",
+				ErrInvalidRequest, vertex.ID, vt.Prefix)
 		}
 		if match == nil || vt.Collection == preferred {
 			match = vt
@@ -460,8 +521,9 @@ func (g *Graph) vertexMapping(vertex *gdbi.Vertex, preferred string) (VertexTabl
 
 // edgeMapping selects the mapping for an edge, favoring the collection that
 // already stores it. The edge ID must carry the mapping prefix so that it is
-// unchanged when the graph is reconstructed from rows.
-func (g *Graph) edgeMapping(edge *gdbi.Edge, preferred string) *EdgeTable {
+// unchanged when the graph is reconstructed from rows, and endpoint values
+// must leave a nonempty suffix so the persisted row keeps usable endpoints.
+func (g *Graph) edgeMapping(edge *gdbi.Edge, preferred string) (*EdgeTable, error) {
 	var match *EdgeTable
 	for i := range g.mapping.Edges {
 		mapping := &g.mapping.Edges[i]
@@ -471,14 +533,22 @@ func (g *Graph) edgeMapping(edge *gdbi.Edge, preferred string) *EdgeTable {
 			!strings.HasPrefix(edge.To, mapping.To.Prefix) {
 			continue
 		}
+		if strings.TrimPrefix(edge.From, mapping.From.Prefix) == "" ||
+			strings.TrimPrefix(edge.To, mapping.To.Prefix) == "" {
+			return nil, fmt.Errorf("%w: edge %q has an empty endpoint after removing its prefix",
+				ErrInvalidRequest, edge.ID)
+		}
 		if mapping.Collection == preferred {
-			return mapping
+			return mapping, nil
 		}
 		if match == nil {
 			match = mapping
 		}
 	}
-	return match
+	if match == nil {
+		return nil, fmt.Errorf("%w: no edge mapping for %q with label %q", ErrInvalidRequest, edge.ID, edge.Label)
+	}
+	return match, nil
 }
 
 func (g *Graph) BulkAdd(stream <-chan *gdbi.GraphElement) error {
@@ -512,7 +582,9 @@ func (g *Graph) BulkDel(data *gdbi.DeleteData) error {
 }
 
 // DelVertex removes a vertex and its incident edges. The cache is only updated
-// for rows the backend has deleted, so a failed call can be retried.
+// for rows the backend has deleted, so a failed call can be retried. Rows that
+// also store another graph element are refused, because deleting them would
+// destroy elements that remain in the cache.
 func (g *Graph) DelVertex(key string) error {
 	writer, writable := g.driver.(WriteTableDriver)
 	if !writable || !g.driver.Capabilities().Writable {
@@ -526,27 +598,25 @@ func (g *Graph) DelVertex(key string) error {
 	}
 	incident := append([]*edgeRecord(nil), g.outEdges[key]...)
 	incident = append(incident, g.inEdges[key]...)
-	if len(incident) > 0 {
-		// Deleting an edge row that also stores another vertex would destroy it.
-		otherRows := map[rowRef]bool{}
-		for id, other := range g.vertices {
-			if id != key {
-				otherRows[other.row] = true
-			}
-		}
-		for _, record := range incident {
-			if otherRows[record.row] {
-				return fmt.Errorf("%w: deleting vertex %q: edge %q shares a row with another vertex",
-					ErrUnsupported, key, record.edge.ID)
-			}
-		}
-	}
+	rows := []rowRef{vertex.row}
+	records := []*edgeRecord(nil)
 	for _, record := range incident {
 		// Self-loops are listed twice.
 		if g.edges[record.edge.ID] != record {
 			continue
 		}
-		if err := deleteRow(writer, record.row); err != nil {
+		rows = append(rows, record.row)
+		records = append(records, record)
+	}
+	owners := g.rowOwners()
+	for _, row := range rows {
+		if len(owners[row]) > 1 {
+			return fmt.Errorf("%w: deleting vertex %q: row %s.%s is shared with %s",
+				ErrUnsupported, key, row.collection, row.id, strings.Join(owners[row], ", "))
+		}
+	}
+	for i, record := range records {
+		if err := deleteRow(writer, rows[i+1]); err != nil {
 			return err
 		}
 		g.unindexEdge(record)
@@ -558,6 +628,9 @@ func (g *Graph) DelVertex(key string) error {
 	return nil
 }
 
+// DelEdge removes an edge. Rows that also store another graph element are
+// refused, because deleting them would destroy elements that remain in the
+// cache.
 func (g *Graph) DelEdge(key string) error {
 	writer, writable := g.driver.(WriteTableDriver)
 	if !writable || !g.driver.Capabilities().Writable {
@@ -568,6 +641,10 @@ func (g *Graph) DelEdge(key string) error {
 	record, ok := g.edges[key]
 	if !ok {
 		return nil
+	}
+	if owners := g.rowOwners()[record.row]; len(owners) > 1 {
+		return fmt.Errorf("%w: deleting edge %q: row %s.%s is shared with %s",
+			ErrUnsupported, key, record.row.collection, record.row.id, strings.Join(owners, ", "))
 	}
 	if err := deleteRow(writer, record.row); err != nil {
 		return err
@@ -744,9 +821,9 @@ func (g *Graph) GetOutChannel(ctx context.Context, req chan gdbi.ElementLookup, 
 				if len(edgeLabels) > 0 && !containsString(edgeLabels, record.edge.Label) {
 					continue
 				}
-				found = true
 				vertex := g.GetVertex(record.edge.To, load)
 				if vertex != nil {
+					found = true
 					next := lookup
 					next.Vertex = vertex
 					sendLookup(ctx, out, next)
@@ -779,9 +856,9 @@ func (g *Graph) GetInChannel(ctx context.Context, req chan gdbi.ElementLookup, l
 				if len(edgeLabels) > 0 && !containsString(edgeLabels, record.edge.Label) {
 					continue
 				}
-				found = true
 				vertex := g.GetVertex(record.edge.From, load)
 				if vertex != nil {
+					found = true
 					next := lookup
 					next.Vertex = vertex
 					sendLookup(ctx, out, next)

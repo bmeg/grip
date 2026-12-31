@@ -2,6 +2,7 @@ package filetable_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -219,6 +220,66 @@ func TestLookupByFieldTypes(t *testing.T) {
 		}
 		if count != test.count {
 			t.Errorf("LookupByField(%#v) returned %d rows", test.value, count)
+		}
+	}
+}
+
+func TestBigIntegerIDsKeepPrecision(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "rows.jsonl", `{"id":9007199254740992,"v":"a"}
+{"id":9007199254740993,"v":"b"}
+`)
+	driver, err := filetable.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{
+		"9007199254740992": "a",
+		"9007199254740993": "b",
+	} {
+		row, err := driver.LookupByID(context.Background(), "rows.jsonl", id)
+		if err != nil {
+			t.Fatalf("LookupByID(%q): %v", id, err)
+		}
+		if got := row.Data["v"]; got != want {
+			t.Errorf("row %q has v=%v, want %q", id, got, want)
+		}
+	}
+}
+
+func TestLookupByFieldNumericKinds(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "rows.jsonl", `{"id":"1","n":5,"big":9007199254740993}
+{"id":"2","n":6.5,"big":7}
+`)
+	driver, err := filetable.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		field string
+		value interface{}
+		count int
+	}{
+		{"n", 5, 1},
+		{"n", 5.0, 1},
+		{"n", json.Number("5"), 1},
+		{"n", "5", 0},
+		{"n", 6.5, 1},
+		{"big", json.Number("9007199254740993"), 1},
+		{"big", 7, 1},
+		{"big", 9007199254740993, 1},
+	} {
+		stream, err := driver.LookupByField(context.Background(), "rows.jsonl", test.field, test.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for range stream {
+			count++
+		}
+		if count != test.count {
+			t.Errorf("LookupByField(%s, %#v) returned %d rows, want %d", test.field, test.value, count, test.count)
 		}
 	}
 }

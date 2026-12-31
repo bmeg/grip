@@ -274,3 +274,89 @@ func TestTableGraphAsResourceNode(t *testing.T) {
 		t.Fatalf("GetInfo() = %#v", info)
 	}
 }
+
+func TestTableGraphDuplicateVertexID(t *testing.T) {
+	driver := &graphFakeTable{
+		collections: map[string]griptable.Collection{
+			"a": {Name: "a"}, "b": {Name: "b"},
+		},
+		rows: map[string][]*griptable.Row{
+			"a": {{ID: "1", Data: map[string]interface{}{"id": "1"}}},
+			"b": {{ID: "1", Data: map[string]interface{}{"id": "1"}}},
+		},
+	}
+	_, err := griptable.NewGraph(context.Background(), driver, griptable.Mapping{
+		Vertices: []griptable.VertexTable{
+			{Collection: "a", Label: "A", Prefix: "P:", ID: "id"},
+			{Collection: "b", Label: "B", Prefix: "P:", ID: "id"},
+		},
+	})
+	if !errors.Is(err, griptable.ErrMalformedRow) {
+		t.Fatalf("NewGraph(duplicate vertex ID) = %v", err)
+	}
+}
+
+func TestTableGraphEmitNullUnmappedEndpoint(t *testing.T) {
+	driver := &graphFakeTable{
+		collections: map[string]griptable.Collection{
+			"people":  {Name: "people"},
+			"friends": {Name: "friends"},
+		},
+		rows: map[string][]*griptable.Row{
+			"people": {
+				{ID: "1", Data: map[string]interface{}{"id": "1", "name": "Luke"}},
+				{ID: "2", Data: map[string]interface{}{"id": "2", "name": "Leia"}},
+			},
+			// e1 is mapped (kind=knows); e2 is filtered out of the mapping.
+			"friends": {
+				{ID: "e1", Data: map[string]interface{}{"kind": "knows", "from": "1", "to": "2"}},
+				{ID: "e2", Data: map[string]interface{}{"kind": "other", "from": "2", "to": "1"}},
+			},
+		},
+	}
+	graph, err := griptable.NewGraph(context.Background(), driver, griptable.Mapping{
+		Vertices: []griptable.VertexTable{
+			{Collection: "people", Label: "Person", Prefix: "Person:", ID: "id"},
+		},
+		Edges: []griptable.EdgeTable{{
+			Collection: "friends", Label: "knows",
+			LabelField: "kind", LabelValue: "knows",
+			From: griptable.Endpoint{Field: "from", Prefix: "Person:"},
+			To:   griptable.Endpoint{Field: "to", Prefix: "Person:"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Incoming "knows" edges for Person:1 are filtered to none by label, so
+	// emitNull must emit a null vertex instead of dropping the traveler.
+	req := make(chan gdbi.ElementLookup, 1)
+	req <- gdbi.ElementLookup{ID: "Person:1"}
+	close(req)
+	var nulls int
+	for lookup := range graph.GetInChannel(context.Background(), req, true, true, []string{"knows"}) {
+		if lookup.Vertex == nil {
+			nulls++
+		}
+	}
+	if nulls != 1 {
+		t.Fatalf("GetInChannel emitNull emitted %d null vertices, want 1", nulls)
+	}
+
+	// Person:1 -> Person:2 (both mapped): no null vertex is emitted.
+	req = make(chan gdbi.ElementLookup, 1)
+	req <- gdbi.ElementLookup{ID: "Person:1"}
+	close(req)
+	nulls = 0
+	count := 0
+	for lookup := range graph.GetOutChannel(context.Background(), req, true, true, nil) {
+		count++
+		if lookup.Vertex == nil {
+			nulls++
+		}
+	}
+	if count != 1 || nulls != 0 {
+		t.Fatalf("GetOutChannel emitted %d lookups with %d nulls, want 1/0", count, nulls)
+	}
+}

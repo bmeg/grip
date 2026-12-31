@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -91,9 +92,13 @@ func readJSONLines(path string) ([]*griptable.Row, error) {
 			continue
 		}
 		data := map[string]interface{}{}
-		if err := json.Unmarshal(scanner.Bytes(), &data); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		// Keep integer IDs exact; float64 rounds away precision past 2^53.
+		decoder.UseNumber()
+		if err := decoder.Decode(&data); err != nil {
 			return nil, fmt.Errorf("parsing %s line %d: %w", path, line, err)
 		}
+		exactNumbers(data)
 		id := textID(data)
 		if id == "" {
 			id = strconv.Itoa(line)
@@ -116,6 +121,10 @@ func textID(data map[string]interface{}) string {
 				return v.String()
 			case float64:
 				return strconv.FormatFloat(v, 'f', -1, 64)
+			case int64:
+				return strconv.FormatInt(v, 10)
+			case uint64:
+				return strconv.FormatUint(v, 10)
 			default:
 				if v != nil {
 					return fmt.Sprint(v)
@@ -124,6 +133,52 @@ func textID(data map[string]interface{}) string {
 		}
 	}
 	return ""
+}
+
+// exactNumbers converts json.Number values produced by UseNumber decoding.
+// Integers that fit float64 become float64 so they stay comparable with the
+// float64 values that query conditions and other drivers produce; integers
+// that do not fit keep their exact int64/uint64 form instead of losing
+// precision through float64.
+func exactNumbers(data map[string]interface{}) {
+	for key, value := range data {
+		data[key] = exactNumber(value)
+	}
+}
+
+func exactNumber(value interface{}) interface{} {
+	switch v := value.(type) {
+	case json.Number:
+		// Integers whose decimal text survives a float64 round trip become
+		// float64 so they stay comparable with query conditions and other
+		// drivers; integers that would lose or invent digits keep their exact
+		// integer form.
+		if i, err := v.Int64(); err == nil {
+			if f := float64(i); strconv.FormatInt(int64(f), 10) == v.String() {
+				return f
+			}
+			return i
+		}
+		if u, ok := new(big.Int).SetString(v.String(), 10); ok && u.IsUint64() {
+			if f := float64(u.Uint64()); strconv.FormatUint(uint64(f), 10) == v.String() {
+				return f
+			}
+			return u.Uint64()
+		}
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+		return v
+	case map[string]interface{}:
+		exactNumbers(v)
+		return v
+	case []interface{}:
+		for i, item := range v {
+			v[i] = exactNumber(item)
+		}
+		return v
+	}
+	return value
 }
 
 func primaryKey(fields []griptable.Field) string {
@@ -282,7 +337,7 @@ func (d *Driver) LookupByField(ctx context.Context, collection, field string, va
 				sendError(out, err)
 				return
 			}
-			if got, ok := row.Data[field]; ok && reflect.DeepEqual(got, want) {
+			if got, ok := row.Data[field]; ok && valuesEqual(got, want) {
 				select {
 				case <-ctx.Done():
 					sendError(out, ctx.Err())
@@ -296,8 +351,8 @@ func (d *Driver) LookupByField(ctx context.Context, collection, field string, va
 }
 
 // jsonValue converts value to the types produced by decoding JSON, which is how
-// rows are stored. Numbers of any Go type compare as float64, while values of
-// different JSON types never compare equal.
+// rows are stored. Numbers of any Go type compare numerically via valuesEqual,
+// while values of different JSON types never compare equal.
 func jsonValue(value interface{}) (interface{}, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -306,6 +361,88 @@ func jsonValue(value interface{}) (interface{}, error) {
 	var out interface{}
 	err = json.Unmarshal(raw, &out)
 	return out, err
+}
+
+// number returns the value as a json.Number, or false when it is not a number.
+func number(value interface{}) (json.Number, bool) {
+	switch v := value.(type) {
+	case json.Number:
+		return v, true
+	case float64:
+		return json.Number(strconv.FormatFloat(v, 'f', -1, 64)), true
+	case float32:
+		return json.Number(strconv.FormatFloat(float64(v), 'f', -1, 32)), true
+	case int:
+		return json.Number(strconv.Itoa(v)), true
+	case int64:
+		return json.Number(strconv.FormatInt(v, 10)), true
+	case uint64:
+		return json.Number(strconv.FormatUint(v, 10)), true
+	}
+	switch rv := reflect.ValueOf(value); rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32:
+		return json.Number(strconv.FormatInt(rv.Int(), 10)), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return json.Number(strconv.FormatUint(rv.Uint(), 10)), true
+	}
+	return json.Number(""), false
+}
+
+// valuesEqual compares two decoded JSON values. Numbers compare numerically so
+// that rows stored as json.Number match query values of any numeric Go type
+// without losing precision, while values of different JSON types never match.
+func valuesEqual(a, b interface{}) bool {
+	if an, ok := number(a); ok {
+		bn, ok := number(b)
+		if !ok {
+			return false
+		}
+		af, aErr := an.Float64()
+		bf, bErr := bn.Float64()
+		if aErr == nil && bErr == nil {
+			return af == bf
+		}
+		// Values too large for float64: compare as decimal strings so that no
+		// precision is silently lost or gained on either side.
+		return an.String() == bn.String()
+	}
+	if _, ok := number(b); ok {
+		return false
+	}
+	switch av := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case []interface{}:
+		bv, ok := b.([]interface{})
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if !valuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]interface{}:
+		bv, ok := b.(map[string]interface{})
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for k, v := range av {
+			other, ok := bv[k]
+			if !ok || !valuesEqual(v, other) {
+				return false
+			}
+		}
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // sendError delivers a terminal error without blocking, replacing any unread
