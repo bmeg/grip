@@ -31,6 +31,10 @@ graph, err := table.NewGraph(ctx, driver, table.Mapping{
 })
 ```
 
+An edge ID is the mapping's optional `Prefix` followed by the row ID. Edge IDs must
+be unique within a graph, so give mappings distinct prefixes when their row IDs
+overlap. Edges added with `AddEdge` must use an ID that starts with the prefix.
+
 Use `NewGraphDB` to register multiple named graphs backed by the same driver.
 
 ## Dynamic Go plugins

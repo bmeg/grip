@@ -141,7 +141,7 @@ func TestTableGraphPointAndListLookups(t *testing.T) {
 		t.Fatalf("GetVertex(load=false) = %#v", bare)
 	}
 
-	edge := graph.GetEdge("Person:1-friends-Person:2", true)
+	edge := graph.GetEdge("1-friends-2", true)
 	if edge == nil || edge.From != "Person:1" || edge.To != "Person:2" {
 		t.Fatalf("GetEdge() = %#v", edge)
 	}
@@ -196,7 +196,7 @@ func TestTableGraphAdjacencyChannels(t *testing.T) {
 	close(edgeReq)
 	edges := graph.GetOutEdgeChannel(context.Background(), edgeReq, true, false, nil)
 	edgeLookup := <-edges
-	if edgeLookup.Edge == nil || edgeLookup.Edge.Get().ID != "Person:1-friends-Person:2" {
+	if edgeLookup.Edge == nil || edgeLookup.Edge.Get().ID != "1-friends-2" {
 		t.Fatalf("GetOutEdgeChannel() = %#v", edgeLookup)
 	}
 }
@@ -216,7 +216,7 @@ func TestTableGraphNullAndReadOnlyMutation(t *testing.T) {
 	if err := graph.AddVertex([]*gdbi.Vertex{{ID: "Person:3", Label: "Person"}}); !errors.Is(err, griptable.ErrUnsupported) {
 		t.Fatalf("AddVertex() = %v", err)
 	}
-	if err := graph.DelEdge("Person:1-friends-Person:2"); !errors.Is(err, griptable.ErrUnsupported) {
+	if err := graph.DelEdge("1-friends-2"); !errors.Is(err, griptable.ErrUnsupported) {
 		t.Fatalf("DelEdge() = %v", err)
 	}
 }

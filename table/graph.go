@@ -3,7 +3,9 @@ package table
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,10 +32,12 @@ type VertexTable struct {
 	LabelValue string `json:"labelValue,omitempty"`
 }
 
-// EdgeTable maps a collection to a graph edge label.
+// EdgeTable maps a collection to a graph edge label. The ID of each edge is
+// Prefix followed by the ID of its row, and must be unique within the graph.
 type EdgeTable struct {
 	Collection string   `json:"collection"`
 	Label      string   `json:"label"`
+	Prefix     string   `json:"prefix,omitempty"`
 	From       Endpoint `json:"from"`
 	To         Endpoint `json:"to"`
 	LabelField string   `json:"labelField,omitempty"`
@@ -46,10 +50,20 @@ type Endpoint struct {
 	Prefix string `json:"prefix"`
 }
 
-type edgeRecord struct {
-	edge       gdbi.Edge
+// rowRef locates the backend row that stores a graph element.
+type rowRef struct {
 	collection string
-	rowID      string
+	id         string
+}
+
+type vertexRecord struct {
+	vertex gdbi.Vertex
+	row    rowRef
+}
+
+type edgeRecord struct {
+	edge gdbi.Edge
+	row  rowRef
 }
 
 var _ gdbi.GraphInterface = (*Graph)(nil)
@@ -63,7 +77,7 @@ type Graph struct {
 	mapping Mapping
 
 	mu           sync.RWMutex
-	vertices     map[string]*gdbi.Vertex
+	vertices     map[string]*vertexRecord
 	edges        map[string]*edgeRecord
 	outEdges     map[string][]*edgeRecord
 	inEdges      map[string][]*edgeRecord
@@ -87,7 +101,7 @@ func NewGraph(ctx context.Context, driver TableDriver, mapping Mapping) (*Graph,
 	g := &Graph{
 		driver:       driver,
 		mapping:      mapping,
-		vertices:     map[string]*gdbi.Vertex{},
+		vertices:     map[string]*vertexRecord{},
 		edges:        map[string]*edgeRecord{},
 		outEdges:     map[string][]*edgeRecord{},
 		inEdges:      map[string][]*edgeRecord{},
@@ -95,8 +109,12 @@ func NewGraph(ctx context.Context, driver TableDriver, mapping Mapping) (*Graph,
 		edgeLabels:   map[string]bool{},
 	}
 
+	// Cancel abandoned scans so backends can release them on early return.
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	for _, vt := range mapping.Vertices {
-		stream, err := driver.Scan(ctx, vt.Collection, ScanOptions{})
+		stream, err := driver.Scan(scanCtx, vt.Collection, ScanOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("scan vertex collection %q: %w", vt.Collection, err)
 		}
@@ -118,15 +136,18 @@ func NewGraph(ctx context.Context, driver TableDriver, mapping Mapping) (*Graph,
 				return nil, fmt.Errorf("%w: vertex row %q has no ID field %q", ErrMalformedRow, result.Row.ID, vt.ID)
 			}
 			id := vt.Prefix + key
-			g.vertices[id] = &gdbi.Vertex{
-				ID: id, Label: vt.Label, Data: cloneData(result.Row.Data), Loaded: true,
+			g.vertices[id] = &vertexRecord{
+				vertex: gdbi.Vertex{
+					ID: id, Label: vt.Label, Data: cloneData(result.Row.Data), Loaded: true,
+				},
+				row: rowRef{collection: vt.Collection, id: result.Row.ID},
 			}
 			g.vertexLabels[vt.Label] = true
 		}
 	}
 
 	for _, et := range mapping.Edges {
-		stream, err := driver.Scan(ctx, et.Collection, ScanOptions{})
+		stream, err := driver.Scan(scanCtx, et.Collection, ScanOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("scan edge collection %q: %w", et.Collection, err)
 		}
@@ -147,18 +168,19 @@ func NewGraph(ctx context.Context, driver TableDriver, mapping Mapping) (*Graph,
 			}
 			fromID := et.From.Prefix + fromValue
 			toID := et.To.Prefix + toValue
-			id := fromID + "-" + et.Label + "-" + toID
+			id := et.Prefix + result.Row.ID
+			if _, exists := g.edges[id]; exists {
+				return nil, fmt.Errorf("%w: duplicate edge ID %q in collection %q, configure distinct edge prefixes",
+					ErrMalformedRow, id, et.Collection)
+			}
 			rec := &edgeRecord{
 				edge: gdbi.Edge{
 					ID: id, Label: et.Label, From: fromID, To: toID,
 					Data: cloneData(result.Row.Data), Loaded: true,
 				},
-				collection: et.Collection,
-				rowID:      result.Row.ID,
+				row: rowRef{collection: et.Collection, id: result.Row.ID},
 			}
-			g.edges[id] = rec
-			g.outEdges[fromID] = append(g.outEdges[fromID], rec)
-			g.inEdges[toID] = append(g.inEdges[toID], rec)
+			g.indexEdge(rec)
 			g.edgeLabels[et.Label] = true
 		}
 	}
@@ -215,12 +237,58 @@ func textValue(value interface{}) string {
 	}
 }
 
+// cloneData deep copies row data, including nested maps and arrays.
 func cloneData(data map[string]interface{}) map[string]interface{} {
 	out := make(map[string]interface{}, len(data))
 	for key, value := range data {
-		out[key] = value
+		out[key] = cloneValue(value)
 	}
 	return out
+}
+
+func cloneValue(value interface{}) interface{} {
+	if value == nil {
+		return nil
+	}
+	return cloneReflect(reflect.ValueOf(value)).Interface()
+}
+
+func cloneReflect(value reflect.Value) reflect.Value {
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return value
+		}
+		out := reflect.New(value.Type()).Elem()
+		out.Set(cloneReflect(value.Elem()))
+		return out
+	case reflect.Map:
+		if value.IsNil() {
+			return value
+		}
+		out := reflect.MakeMapWithSize(value.Type(), value.Len())
+		for iter := value.MapRange(); iter.Next(); {
+			out.SetMapIndex(iter.Key(), cloneReflect(iter.Value()))
+		}
+		return out
+	case reflect.Slice:
+		if value.IsNil() {
+			return value
+		}
+		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflect(value.Index(i)))
+		}
+		return out
+	case reflect.Array:
+		out := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflect(value.Index(i)))
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func (g *Graph) Compiler() gdbi.Compiler {
@@ -233,11 +301,12 @@ func (g *Graph) GetTimestamp() string {
 
 func (g *Graph) GetVertex(key string, load bool) *gdbi.Vertex {
 	g.mu.RLock()
-	vertex, ok := g.vertices[key]
+	record, ok := g.vertices[key]
 	g.mu.RUnlock()
 	if !ok {
 		return nil
 	}
+	vertex := record.vertex
 	if !load {
 		return &gdbi.Vertex{ID: vertex.ID, Label: vertex.Label, Loaded: false}
 	}
@@ -269,19 +338,39 @@ func (g *Graph) AddVertex(vertices []*gdbi.Vertex) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, vertex := range vertices {
-		mapping, key, err := g.vertexMapping(vertex)
+		old := g.vertices[vertex.ID]
+		preferred := ""
+		if old != nil {
+			preferred = old.row.collection
+		}
+		mapping, key, err := g.vertexMapping(vertex, preferred)
 		if err != nil {
 			return err
 		}
+		row := rowRef{collection: mapping.Collection, id: key}
+		if old != nil && old.row.collection == mapping.Collection {
+			row = old.row
+		}
 		data := cloneData(vertex.Data)
 		data[mapping.ID] = key
-		if err := writer.PutRow(context.Background(), mapping.Collection, &Row{
-			ID: key, Data: data,
+		if mapping.LabelField != "" {
+			data[mapping.LabelField] = mapping.LabelValue
+		}
+		if err := writer.PutRow(context.Background(), row.collection, &Row{
+			ID: row.id, Data: data,
 		}); err != nil {
 			return err
 		}
-		g.vertices[vertex.ID] = &gdbi.Vertex{
-			ID: vertex.ID, Label: vertex.Label, Data: cloneData(data), Loaded: true,
+		if old != nil && old.row != row {
+			if err := deleteRow(writer, old.row); err != nil {
+				return err
+			}
+		}
+		g.vertices[vertex.ID] = &vertexRecord{
+			vertex: gdbi.Vertex{
+				ID: vertex.ID, Label: vertex.Label, Data: cloneData(data), Loaded: true,
+			},
+			row: row,
 		}
 		g.vertexLabels[mapping.Label] = true
 	}
@@ -296,52 +385,100 @@ func (g *Graph) AddEdge(edges []*gdbi.Edge) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, edge := range edges {
-		mapping := g.edgeMapping(edge)
+		old := g.edges[edge.ID]
+		preferred := ""
+		if old != nil {
+			preferred = old.row.collection
+		}
+		mapping := g.edgeMapping(edge, preferred)
 		if mapping == nil {
-			return fmt.Errorf("%w: no edge mapping for label %q", ErrInvalidRequest, edge.Label)
+			return fmt.Errorf("%w: no edge mapping for %q with label %q", ErrInvalidRequest, edge.ID, edge.Label)
 		}
 		data := cloneData(edge.Data)
 		data[mapping.From.Field] = strings.TrimPrefix(edge.From, mapping.From.Prefix)
 		data[mapping.To.Field] = strings.TrimPrefix(edge.To, mapping.To.Prefix)
-		rowID := edge.ID
-		if err := writer.PutRow(context.Background(), mapping.Collection, &Row{ID: rowID, Data: data}); err != nil {
+		if mapping.LabelField != "" {
+			data[mapping.LabelField] = mapping.LabelValue
+		}
+		row := rowRef{collection: mapping.Collection, id: strings.TrimPrefix(edge.ID, mapping.Prefix)}
+		if err := writer.PutRow(context.Background(), row.collection, &Row{ID: row.id, Data: data}); err != nil {
 			return err
 		}
-		rec := &edgeRecord{
+		if old != nil {
+			if old.row != row {
+				if err := deleteRow(writer, old.row); err != nil {
+					return err
+				}
+			}
+			g.unindexEdge(old)
+		}
+		g.indexEdge(&edgeRecord{
 			edge: gdbi.Edge{
 				ID: edge.ID, Label: edge.Label, From: edge.From, To: edge.To,
 				Data: cloneData(data), Loaded: true,
 			},
-			collection: mapping.Collection,
-			rowID:      rowID,
-		}
-		g.edges[edge.ID] = rec
-		g.outEdges[edge.From] = append(g.outEdges[edge.From], rec)
-		g.inEdges[edge.To] = append(g.inEdges[edge.To], rec)
-		g.edgeLabels[edge.Label] = true
+			row: row,
+		})
 	}
 	return nil
 }
 
-func (g *Graph) vertexMapping(vertex *gdbi.Vertex) (VertexTable, string, error) {
-	for _, vt := range g.mapping.Vertices {
-		if vt.Label == vertex.Label && strings.HasPrefix(vertex.ID, vt.Prefix) {
-			return vt, strings.TrimPrefix(vertex.ID, vt.Prefix), nil
-		}
-	}
-	return VertexTable{}, "", fmt.Errorf("%w: no vertex mapping for %q", ErrInvalidRequest, vertex.ID)
+func (g *Graph) indexEdge(record *edgeRecord) {
+	g.edges[record.edge.ID] = record
+	g.outEdges[record.edge.From] = append(g.outEdges[record.edge.From], record)
+	g.inEdges[record.edge.To] = append(g.inEdges[record.edge.To], record)
+	g.edgeLabels[record.edge.Label] = true
 }
 
-func (g *Graph) edgeMapping(edge *gdbi.Edge) *EdgeTable {
+func (g *Graph) unindexEdge(record *edgeRecord) {
+	delete(g.edges, record.edge.ID)
+	g.outEdges[record.edge.From] = removeEdge(g.outEdges[record.edge.From], record)
+	g.inEdges[record.edge.To] = removeEdge(g.inEdges[record.edge.To], record)
+}
+
+// vertexMapping selects the mapping for a vertex, favoring the collection that
+// already stores it.
+func (g *Graph) vertexMapping(vertex *gdbi.Vertex, preferred string) (VertexTable, string, error) {
+	var match *VertexTable
+	for i := range g.mapping.Vertices {
+		vt := &g.mapping.Vertices[i]
+		if vt.Label != vertex.Label || !strings.HasPrefix(vertex.ID, vt.Prefix) {
+			continue
+		}
+		if match == nil || vt.Collection == preferred {
+			match = vt
+		}
+		if vt.Collection == preferred {
+			break
+		}
+	}
+	if match == nil {
+		return VertexTable{}, "", fmt.Errorf("%w: no vertex mapping for %q", ErrInvalidRequest, vertex.ID)
+	}
+	return *match, strings.TrimPrefix(vertex.ID, match.Prefix), nil
+}
+
+// edgeMapping selects the mapping for an edge, favoring the collection that
+// already stores it. The edge ID must carry the mapping prefix so that it is
+// unchanged when the graph is reconstructed from rows.
+func (g *Graph) edgeMapping(edge *gdbi.Edge, preferred string) *EdgeTable {
+	var match *EdgeTable
 	for i := range g.mapping.Edges {
 		mapping := &g.mapping.Edges[i]
-		if mapping.Label == edge.Label &&
-			strings.HasPrefix(edge.From, mapping.From.Prefix) &&
-			strings.HasPrefix(edge.To, mapping.To.Prefix) {
+		if mapping.Label != edge.Label ||
+			!strings.HasPrefix(edge.ID, mapping.Prefix) || len(edge.ID) == len(mapping.Prefix) ||
+			!strings.HasPrefix(edge.From, mapping.From.Prefix) ||
+			!strings.HasPrefix(edge.To, mapping.To.Prefix) {
+			continue
+		}
+		if mapping.Collection == preferred {
 			return mapping
 		}
+		if match == nil {
+			match = mapping
+		}
 	}
-	return nil
+	return match
 }
 
 func (g *Graph) BulkAdd(stream <-chan *gdbi.GraphElement) error {
@@ -374,24 +511,50 @@ func (g *Graph) BulkDel(data *gdbi.DeleteData) error {
 	return nil
 }
 
+// DelVertex removes a vertex and its incident edges. The cache is only updated
+// for rows the backend has deleted, so a failed call can be retried.
 func (g *Graph) DelVertex(key string) error {
 	writer, writable := g.driver.(WriteTableDriver)
 	if !writable || !g.driver.Capabilities().Writable {
 		return fmt.Errorf("%w: vertex mutation", ErrUnsupported)
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	vertex, ok := g.vertices[key]
-	if ok {
-		delete(g.vertices, key)
+	if !ok {
+		return nil
 	}
-	g.mu.Unlock()
-	if ok {
-		for _, vt := range g.mapping.Vertices {
-			if strings.HasPrefix(key, vt.Prefix) && (!ok || vt.Label == vertex.Label) {
-				return writer.DeleteRow(context.Background(), vt.Collection, strings.TrimPrefix(key, vt.Prefix))
+	incident := append([]*edgeRecord(nil), g.outEdges[key]...)
+	incident = append(incident, g.inEdges[key]...)
+	if len(incident) > 0 {
+		// Deleting an edge row that also stores another vertex would destroy it.
+		otherRows := map[rowRef]bool{}
+		for id, other := range g.vertices {
+			if id != key {
+				otherRows[other.row] = true
+			}
+		}
+		for _, record := range incident {
+			if otherRows[record.row] {
+				return fmt.Errorf("%w: deleting vertex %q: edge %q shares a row with another vertex",
+					ErrUnsupported, key, record.edge.ID)
 			}
 		}
 	}
+	for _, record := range incident {
+		// Self-loops are listed twice.
+		if g.edges[record.edge.ID] != record {
+			continue
+		}
+		if err := deleteRow(writer, record.row); err != nil {
+			return err
+		}
+		g.unindexEdge(record)
+	}
+	if err := deleteRow(writer, vertex.row); err != nil {
+		return err
+	}
+	delete(g.vertices, key)
 	return nil
 }
 
@@ -401,17 +564,25 @@ func (g *Graph) DelEdge(key string) error {
 		return fmt.Errorf("%w: edge mutation", ErrUnsupported)
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	record, ok := g.edges[key]
-	if ok {
-		delete(g.edges, key)
-		g.outEdges[record.edge.From] = removeEdge(g.outEdges[record.edge.From], record)
-		g.inEdges[record.edge.To] = removeEdge(g.inEdges[record.edge.To], record)
-	}
-	g.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	return writer.DeleteRow(context.Background(), record.collection, record.rowID)
+	if err := deleteRow(writer, record.row); err != nil {
+		return err
+	}
+	g.unindexEdge(record)
+	return nil
+}
+
+// deleteRow deletes a row, treating a row that is already missing as deleted.
+func deleteRow(writer WriteTableDriver, row rowRef) error {
+	err := writer.DeleteRow(context.Background(), row.collection, row.id)
+	if errors.Is(err, ErrRowNotFound) {
+		return nil
+	}
+	return err
 }
 
 func removeEdge(edges []*edgeRecord, target *edgeRecord) []*edgeRecord {
@@ -433,8 +604,8 @@ func (g *Graph) VertexLabelScan(ctx context.Context, label string) chan string {
 		}
 		g.mu.RLock()
 		ids := make([]string, 0)
-		for id, vertex := range g.vertices {
-			if label == "" || vertex.Label == label {
+		for id, record := range g.vertices {
+			if label == "" || record.vertex.Label == label {
 				ids = append(ids, id)
 			}
 		}
@@ -496,7 +667,8 @@ func (g *Graph) GetVertexList(ctx context.Context, load bool) <-chan *gdbi.Verte
 		defer close(out)
 		g.mu.RLock()
 		vertices := make([]*gdbi.Vertex, 0, len(g.vertices))
-		for _, vertex := range g.vertices {
+		for _, record := range g.vertices {
+			vertex := record.vertex
 			if load {
 				vertices = append(vertices, &gdbi.Vertex{
 					ID: vertex.ID, Label: vertex.Label, Data: cloneData(vertex.Data), Loaded: true,

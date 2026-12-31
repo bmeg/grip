@@ -88,7 +88,14 @@ func NewConfiguredGraphDB(ctx context.Context, config Config) (gdbi.GraphDB, err
 	if err != nil {
 		return nil, fmt.Errorf("starting table driver %q: %w", config.Driver, err)
 	}
-	return NewGraphDB(ctx, driver, config)
+	db, err := NewGraphDB(ctx, driver, config)
+	if err != nil {
+		if closer, ok := driver.(CloseTableDriver); ok {
+			_ = closer.Close()
+		}
+		return nil, err
+	}
+	return db, nil
 }
 
 // GraphDB manages named graphs backed by one table driver.

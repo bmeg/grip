@@ -192,3 +192,33 @@ func graphVertices(graph interface {
 	}
 	return out
 }
+
+func TestLookupByFieldTypes(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "rows.jsonl", `{"id":"1","v":true}
+{"id":"2","v":["a b"]}
+{"id":"3","v":5}
+`)
+	driver, err := filetable.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		value interface{}
+		count int
+	}{
+		{true, 1}, {"true", 0}, {[]string{"a b"}, 1}, {[]string{"a", "b"}, 0}, {5, 1}, {"5", 0}, {nil, 0},
+	} {
+		stream, err := driver.LookupByField(context.Background(), "rows.jsonl", "v", test.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for range stream {
+			count++
+		}
+		if count != test.count {
+			t.Errorf("LookupByField(%#v) returned %d rows", test.value, count)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,11 +212,11 @@ func (d *Driver) Scan(ctx context.Context, collection string, options griptable.
 	if !ok {
 		return nil, griptable.ErrCollectionNotFound
 	}
-	out := make(chan griptable.RowResult)
+	out := make(chan griptable.RowResult, 1)
 	go func() {
 		defer close(out)
 		if err := ctx.Err(); err != nil {
-			out <- griptable.RowResult{Err: err}
+			sendError(out, err)
 			return
 		}
 		start := 0
@@ -230,7 +231,7 @@ func (d *Driver) Scan(ctx context.Context, collection string, options griptable.
 		sent := 0
 		for _, row := range rows[start:] {
 			if err := ctx.Err(); err != nil {
-				out <- griptable.RowResult{Err: err}
+				sendError(out, err)
 				return
 			}
 			if options.Limit > 0 && sent >= options.Limit {
@@ -238,7 +239,7 @@ func (d *Driver) Scan(ctx context.Context, collection string, options griptable.
 			}
 			select {
 			case <-ctx.Done():
-				out <- griptable.RowResult{Err: ctx.Err()}
+				sendError(out, ctx.Err())
 				return
 			case out <- griptable.RowResult{Row: row}:
 				sent++
@@ -269,20 +270,22 @@ func (d *Driver) LookupByField(ctx context.Context, collection, field string, va
 	if !ok {
 		return nil, griptable.ErrCollectionNotFound
 	}
-	out := make(chan griptable.RowResult)
+	want, err := jsonValue(value)
+	if err != nil {
+		return nil, fmt.Errorf("%w: lookup value for field %q: %v", griptable.ErrInvalidRequest, field, err)
+	}
+	out := make(chan griptable.RowResult, 1)
 	go func() {
 		defer close(out)
 		for _, row := range rows {
-			select {
-			case <-ctx.Done():
-				out <- griptable.RowResult{Err: ctx.Err()}
+			if err := ctx.Err(); err != nil {
+				sendError(out, err)
 				return
-			default:
 			}
-			if fmt.Sprint(row.Data[field]) == fmt.Sprint(value) {
+			if got, ok := row.Data[field]; ok && reflect.DeepEqual(got, want) {
 				select {
 				case <-ctx.Done():
-					out <- griptable.RowResult{Err: ctx.Err()}
+					sendError(out, ctx.Err())
 					return
 				case out <- griptable.RowResult{Row: row}:
 				}
@@ -290,6 +293,29 @@ func (d *Driver) LookupByField(ctx context.Context, collection, field string, va
 		}
 	}()
 	return out, nil
+}
+
+// jsonValue converts value to the types produced by decoding JSON, which is how
+// rows are stored. Numbers of any Go type compare as float64, while values of
+// different JSON types never compare equal.
+func jsonValue(value interface{}) (interface{}, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var out interface{}
+	err = json.Unmarshal(raw, &out)
+	return out, err
+}
+
+// sendError delivers a terminal error without blocking, replacing any unread
+// row. out must be buffered and the caller must be its only sender.
+func sendError(out chan griptable.RowResult, err error) {
+	select {
+	case <-out:
+	default:
+	}
+	out <- griptable.RowResult{Err: err}
 }
 
 // DiscoverMapping builds a label-aware graph mapping from a conformance

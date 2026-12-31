@@ -20,7 +20,7 @@
 | Operation | Status |
 |---|---|
 | `AddVertex` / `AddEdge` | Supported only when the table implements `WriteTableDriver` and advertises `Writable=true`. |
-| `DelVertex` / `DelEdge` | Supported only through the write capability. Missing rows are currently no-ops for deletes. |
+| `DelVertex` / `DelEdge` | Supported only through the write capability. Missing rows are currently no-ops for deletes. `DelVertex` also deletes incident edge rows, and is refused if one of them stores another vertex. |
 | `BulkAdd` / `BulkDel` | Delegates element operations; bulk write interfaces are not required. |
 | Vertex indexes | Unsupported. Indexed fields remain backend metadata and do not mutate graph indexes. |
 | Edge index mutation | No separate edge index API exists. |
@@ -35,6 +35,5 @@
 - Add an edge map keyed by label and endpoints to reduce edge fanout.
 - Add cursor/limit propagation to graph construction and large collection scans.
 - Track graph mutations and timestamps in write-capable adapters.
-- Return explicit duplicate-edge semantics rather than allowing map key overwrite.
 - Add direct edge data for in-memory rows and avoid re-cloning maps in hot channels.
 - Add plugin ABI metadata beyond constructor signature, including Go/platform/CGO compatibility.
